@@ -14,13 +14,19 @@
 # tier (it runs ~3h before the rest) by matching the run-name below.
 
 name: LinkedIn EU Frontend Scraper
-run-name: LinkedIn EU Frontend Scraper (${{ inputs.tier || 'all' }})
+# A scheduled run has no inputs; its tier comes from which cron fired. Keep
+# these crons in sync with the TIER expression under `env:` below. The
+# "(cities)" suffix matters: dedupe-jobs.yml skips that tier by display title.
+run-name: LinkedIn EU Frontend Scraper (${{ inputs.tier || (github.event.schedule == '23 5 * * *' && 'cities') || (github.event.schedule == '27 8 * * *' && 'countries') || 'all' }})
 
 on:
-  # No `schedule:` on purpose - see docs/scheduling.md. A Claude cloud routine
-  # dispatches this daily, right after jobspy.yml, because GitHub's cron queue
-  # is unreliable here (up to 11h16m late on 2026-08-27). The two pipelines can
-  # still overlap; the push step below rebases, so that stays survivable.
+  # GitHub cron is the scheduler again (see docs/scheduling.md). Split
+  # schedule: Tier 1 (cities) at 05:23, Tier 2 (countries) ~3h later with the
+  # rest of the day's batch. The push step below rebases, so overlapping with
+  # the other pipelines stays survivable.
+  schedule:
+    - cron: "23 5 * * *" # tier=cities
+    - cron: "27 8 * * *" # tier=countries
   workflow_dispatch:
     inputs:
       tier:
@@ -33,48 +39,58 @@ on:
 permissions:
   contents: write
 
+# One LinkedIn run at a time, as on the old single self-hosted runner: if
+# Tier 1 runs late, Tier 2 queues behind it instead of hitting LinkedIn in
+# parallel. (Two pending runs max: GitHub cancels the older *pending* one if a
+# third arrives, which only happens with stacked manual dispatches.)
+concurrency:
+  group: linkedin
+  cancel-in-progress: false
+
 jobs:
   scrape:
-    # Self-hosted (Debian laptop): free minutes on a private repo, and a
-    # residential IP LinkedIn throttles less. ~47 min/run of mostly sleep was
-    # most of the 2,000 hosted minutes. Keep the repo private - on a public repo
-    # fork PRs could run code on this machine. One runner = one job at a time,
-    # so cities/countries queue behind each other instead of running together.
-    runs-on: [self-hosted, linux, x64]
+    # GitHub-hosted (the self-hosted laptop is gone). Public repo, so minutes
+    # are free. Hosted IPs are datacenter IPs LinkedIn throttles harder than
+    # the old residential one - the cities/countries split exists to spread the
+    # requests; watch data/counts-linkedin.csv for zeros (soft block).
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      TIER: ${{ inputs.tier || (github.event.schedule == '23 5 * * *' && 'cities') || (github.event.schedule == '27 8 * * *' && 'countries') || 'all' }}
     steps:
       - uses: actions/checkout@v4
 
-      # setup-python only supports Ubuntu images; uv fetches a standalone 3.12
-      # on any Linux (Debian 13's system 3.13 may lack wheels jobspy pins).
-      - uses: astral-sh/setup-uv@v6
-      - run: |
-          uv venv --python 3.12
-          uv pip install -r requirements.txt
-          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
 
-      # no setup-node: index.js is dependency-free; needs `nodejs` from apt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
 
       - name: Scrape (LinkedIn -> jobs.json)
         run: python linkedin_scrape.py
         env:
-          LINKEDIN_TIER: ${{ inputs.tier }}
+          LINKEDIN_TIER: ${{ env.TIER }}
 
       - name: Save fresh jobs snapshot (for dedupe-jobs.yml)
-        run: cp jobs.json data/fresh-linkedin-${{ inputs.tier }}.json
+        run: cp jobs.json data/fresh-linkedin-${{ env.TIER }}.json
 
       - name: Filter, build CSV, notify (shared with the JobSpy pipeline)
         run: node index.js jobs.json
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          SOURCE_LABEL: LinkedIn-${{ inputs.tier }}
+          SOURCE_LABEL: LinkedIn-${{ env.TIER }}
 
       - name: Persist seen jobs
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add data/seen-jobs-linkedin.json data/fresh-linkedin-${{ inputs.tier }}.json data/counts-linkedin.csv
-          git diff --quiet --cached || git commit -m "chore: update seen + fresh LinkedIn (${{ inputs.tier }}) jobs [skip ci]"
+          git add data/seen-jobs-linkedin.json data/fresh-linkedin-${{ env.TIER }}.json data/counts-linkedin.csv
+          git diff --quiet --cached || git commit -m "chore: update seen + fresh LinkedIn (${{ env.TIER }}) jobs [skip ci]"
           # Three source pipelines are now dispatched together, so their pushes
           # race. They touch disjoint ledger files, so there is never a content
           # conflict - only a stale branch tip - and a rebase + retry clears it.

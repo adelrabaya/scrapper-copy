@@ -14,10 +14,17 @@
 name: Google Jobs EU Frontend Scraper
 
 on:
-  # No `schedule:` on purpose - see docs/scheduling.md. Dispatched daily by a
-  # Claude cloud routine. Keeping a GitHub cron here as well would double the
-  # SerpApi spend and blow the 250/month tier (see the budget note above).
+  # Exactly one scheduler: this cron. Do NOT also point a Claude routine (or
+  # anything else) at this workflow - a second daily run doubles the SerpApi
+  # spend and blows the 250/month tier (see the budget note above). Manual
+  # runs cost 8 calls each too: only use them to replace a missed day.
+  schedule:
+    - cron: "37 8 * * *"
   workflow_dispatch:
+
+concurrency:
+  group: google-jobs
+  cancel-in-progress: false
 
 # needed to commit data/seen-jobs-google.json back
 permissions:
@@ -25,13 +32,19 @@ permissions:
 
 jobs:
   scrape:
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
-      # no setup-python/pip/setup-node: serpapi_scrape.py is stdlib-only
-      # (requirements.txt is the JobSpy pipelines' dependency, not this one's)
-      # and the runner's stock Python 3 + Node run everything here.
+      # no pip install: serpapi_scrape.py is stdlib-only (requirements.txt is
+      # the JobSpy pipelines' dependency, not this one's).
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - name: Scrape (SerpApi google_jobs -> jobs.json)
         run: python3 serpapi_scrape.py
         env:

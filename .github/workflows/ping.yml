@@ -7,8 +7,7 @@
 #
 # Use it whenever the scheduler changes or stops working:
 #   gh workflow run ping.yml     (locally)
-# or from a Claude cloud routine, mcp__github__actions_run_trigger with
-# method=run_workflow, workflow_id=ping.yml, ref=main. See docs/scheduling.md.
+# or from the Actions tab (Dispatch probe -> Run workflow). See docs/scheduling.md.
 
 name: Dispatch probe
 
@@ -17,7 +16,7 @@ on:
 
 jobs:
   ping:
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
     steps:
       - name: Confirm the dispatch arrived
         run: |
@@ -27,7 +26,6 @@ jobs:
           echo "ref:        ${{ github.ref }}"
           echo "started at: $(date -u +%FT%TZ)"
 
-      # Self-hosted runner: fail here, not mid-pipeline, if the laptop lacks a
-      # tool the real workflows call (gh is used by dedupe-jobs.yml's gate).
+      # gh is used by dedupe-jobs.yml's gate; hosted images ship it.
       - name: Runner has the pipelines' tools
         run: python3 --version && node --version && git --version && gh --version

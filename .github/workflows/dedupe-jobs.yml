@@ -44,7 +44,8 @@ jobs:
     # ponytail: if Tier 1 overruns past the 08:20 batch it lands in the next day's
     # merge, not today's (nothing lost - snapshots wait until a merge takes them).
     if: github.event_name != 'workflow_run' || !endsWith(github.event.workflow_run.display_title, '(cities)')
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       skip: ${{ steps.check.outputs.skip }}
     steps:
@@ -63,8 +64,8 @@ jobs:
               exit 0
             fi
           done
-          # One self-hosted runner runs jobs in turn, so this run can start long
-          # after its trigger, once later sources have pushed too. Its checkout
+          # This run can start long after its trigger (queueing behind the
+          # dedupe concurrency group), once later sources have pushed too. Its checkout
           # (github.sha) would miss their snapshots and split the day's merge in
           # two (2026-10-26: 13 + 5), so leave it to the newest dedupe run.
           newer=$(gh api "repos/$GH_REPO/compare/${{ github.sha }}...main" --jq '[.files[]?.filename | select(startswith("data/fresh-"))] | length')
@@ -76,7 +77,8 @@ jobs:
   merge:
     needs: last
     if: needs.last.outputs.skip != 'true'
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -113,8 +115,14 @@ jobs:
           echo "files=${fresh[*]}" >> "$GITHUB_OUTPUT"
           [ "${#fresh[@]}" -ge 1 ] && echo "proceed=true" >> "$GITHUB_OUTPUT" || echo "proceed=false" >> "$GITHUB_OUTPUT"
 
-      # no setup-python/setup-node: dedupe_sources.py is stdlib-only and the
-      # runner's stock Python 3 + Node run everything here.
+      # dedupe_sources.py is stdlib-only; pin versions anyway.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: Merge + fuzzy-dedupe the changed source snapshots
         if: steps.gate.outputs.proceed == 'true'
         run: python3 dedupe_sources.py ${{ steps.gate.outputs.files }}

@@ -19,12 +19,18 @@
 name: JobSpy EU Frontend Scraper
 
 on:
-  # No `schedule:` on purpose - see docs/scheduling.md. GitHub's cron queue
-  # delayed this repo's runs by 28 min to 3h30m routinely and by 11h16m on
-  # 2026-08-27, so a Claude cloud routine dispatches this daily at 08:20 UTC
-  # (11:20 UTC+3) instead. Daily is still enough: HOURS_OLD=48 in the script
-  # overlaps the window, so a skipped or late run loses nothing.
+  # GitHub cron is the scheduler again (the self-hosted laptop is gone - see
+  # docs/scheduling.md). GitHub often starts cron runs late; HOURS_OLD=48 in
+  # the script overlaps the window, so a late or dropped run loses nothing.
+  schedule:
+    - cron: "17 8 * * *"
+  # Manual run: Actions tab -> this workflow -> Run workflow.
   workflow_dispatch:
+
+# Never two at once (a manual run on top of the scheduled one just queues).
+concurrency:
+  group: jobspy
+  cancel-in-progress: false
 
 # needed to commit data/seen-jobs.json back
 permissions:
@@ -32,19 +38,20 @@ permissions:
 
 jobs:
   scrape:
-    # Self-hosted Debian laptop, same as linkedin.yml - see the note there.
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
-      # setup-python only supports Ubuntu images; uv fetches a standalone 3.12.
-      - uses: astral-sh/setup-uv@v6
-      - run: |
-          uv venv --python 3.12
-          uv pip install -r requirements.txt
-          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
 
-      # no setup-node: index.js is dependency-free; needs `nodejs` from apt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
 
       - name: Scrape (JobSpy -> jobs.json)
         run: python jobspy_scrape.py
