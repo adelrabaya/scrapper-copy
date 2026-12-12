@@ -1,0 +1,128 @@
+# Merge step - fires when any source pipeline completes, and merges only when
+# it is the last one still running: whichever source finishes last triggers
+# the day's single merge. No fixed-offset guess and no LLM keeping time.
+# (Until 2026-10-04 the cloud routine polled and dispatched this; on that day
+# it mistook background sleeps for elapsed time and skipped the merge.)
+# The original design was a fixed 06:27 UTC cron 30 min behind the last
+# source's cron; that assumed GitHub starts each pipeline near its cron time,
+# which it repeatedly did not (2026-07-30 and 2026-08-27 both drifted hours).
+# See docs/scheduling.md.
+#
+# Only merges snapshots that changed since the last successful merge (keyed
+# on the commit that merge ran against), so dispatching this any number of
+# times a day sends each source's jobs exactly once - e.g. a second dispatch
+# after the optional LinkedIn Tier 2 run merges just Tier 2. A source that
+# failed or didn't run is excluded and logged, never blocking the others and
+# never re-sent from a stale snapshot.
+
+name: Merge & Dedupe Job Sources
+
+on:
+  # Any conclusion: a failed source still lets the others merge.
+  workflow_run:
+    workflows: ["JobSpy EU Frontend Scraper", "LinkedIn EU Frontend Scraper", "Google Jobs EU Frontend Scraper"]
+    types: [completed]
+  workflow_dispatch:
+
+# `gh run list` (last successful merge) needs actions: read. Nothing is pushed.
+permissions:
+  actions: read
+  contents: read
+
+# Two sources finishing seconds apart both pass the "anything still running?"
+# check; queueing makes the second merge find nothing new and send nothing.
+concurrency:
+  group: dedupe
+  cancel-in-progress: false
+
+jobs:
+  # A separate job, so a "not my turn" run ends with the merge job *skipped*;
+  # the gate below takes only runs whose merge job succeeded as its marker.
+  last:
+    # LinkedIn Tier 1 (cities, linkedin.yml's run-name ends "(cities)") runs ~3h
+    # before the rest of the day's sources; it must not merge on its own.
+    # ponytail: if Tier 1 overruns past the 08:20 batch it lands in the next day's
+    # merge, not today's (nothing lost - snapshots wait until a merge takes them).
+    if: github.event_name != 'workflow_run' || !endsWith(github.event.workflow_run.display_title, '(cities)')
+    runs-on: [self-hosted, linux, x64]
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - name: Skip unless no other source is still running
+        id: check
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for wf in jobspy.yml linkedin.yml google-jobs.yml; do
+            busy=$(gh run list --workflow "$wf" --limit 5 --json status --jq '[.[] | select(.status != "completed")] | length')
+            if [ "$busy" -gt 0 ]; then
+              echo "$wf still running - its completion will merge instead"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          # One self-hosted runner runs jobs in turn, so this run can start long
+          # after its trigger, once later sources have pushed too. Its checkout
+          # (github.sha) would miss their snapshots and split the day's merge in
+          # two (2026-10-26: 13 + 5), so leave it to the newest dedupe run.
+          newer=$(gh api "repos/$GH_REPO/compare/${{ github.sha }}...main" --jq '[.files[]?.filename | select(startswith("data/fresh-"))] | length')
+          if [ "$newer" -gt 0 ]; then
+            echo "newer snapshots on main since ${{ github.sha }} - a later run merges them"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  merge:
+    needs: last
+    if: needs.last.outputs.skip != 'true'
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # need real history for the per-file "changed since last merge?" check below
+
+      - name: Find snapshots changed since the last successful merge
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The marker is a commit, not a timestamp: a snapshot committed on a
+          # runner before the last merge but pushed after it is still newer
+          # than that merge's checkout, so nothing can fall in a gap.
+          # No successful merge yet, or its commit is gone from history: fall
+          # back to "changed today" rather than silently excluding everything.
+          # Last run whose merge job succeeded - not just any successful run,
+          # since a "not my turn" run also ends success with merge skipped.
+          since=""
+          for id in $(gh run list --workflow dedupe-jobs.yml --status success --limit 20 --json databaseId --jq '.[].databaseId'); do
+            if [ "$(gh run view "$id" --json jobs --jq '.jobs[] | select(.name == "merge") | .conclusion')" = success ]; then
+              since=$(gh run view "$id" --json headSha --jq .headSha); break
+            fi
+          done
+          git cat-file -e "$since^{commit}" 2>/dev/null || since=$(git rev-list -1 --before="$(date -u +%F)" HEAD)
+          echo "merging snapshots changed since $since"
+          fresh=()
+          for f in data/fresh-jobspy.json data/fresh-linkedin-all.json data/fresh-linkedin-cities.json data/fresh-linkedin-countries.json data/fresh-google.json; do
+            if [ -n "$(git log --oneline "$since..HEAD" -- "$f")" ]; then
+              fresh+=("$f")
+            else
+              echo "  ! $f unchanged since last merge - excluding"
+            fi
+          done
+          echo "files=${fresh[*]}" >> "$GITHUB_OUTPUT"
+          [ "${#fresh[@]}" -ge 1 ] && echo "proceed=true" >> "$GITHUB_OUTPUT" || echo "proceed=false" >> "$GITHUB_OUTPUT"
+
+      # no setup-python/setup-node: dedupe_sources.py is stdlib-only and the
+      # runner's stock Python 3 + Node run everything here.
+      - name: Merge + fuzzy-dedupe the changed source snapshots
+        if: steps.gate.outputs.proceed == 'true'
+        run: python3 dedupe_sources.py ${{ steps.gate.outputs.files }}
+
+      - name: Filter, build CSV, notify (shared with the 3 source pipelines)
+        if: steps.gate.outputs.proceed == 'true'
+        run: node index.js merged.json
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SOURCE_LABEL: Merged

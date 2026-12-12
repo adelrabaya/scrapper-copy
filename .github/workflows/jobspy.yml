@@ -1,0 +1,76 @@
+# JobSpy pipeline - Indeed + Glassdoor via python-jobspy on the runner.
+#
+#   Sources   Indeed carries the search, Glassdoor adds coverage where it
+#             resolves (see GLASSDOOR_COUNTRIES in jobspy_scrape.py). LinkedIn
+#             is deliberately NOT here: it needs one extra HTTP request per job
+#             for descriptions and 429s fast on GitHub's shared IPs, so it runs
+#             in its own workflow (linkedin.yml) with its own request budget.
+#   Dedup     Diffs against data/seen-jobs.json, committed back each run, so
+#             only genuinely new listings reach Telegram.
+#   Shared    Filtering, CSV building and the Telegram send are NOT duplicated:
+#             jobspy_scrape.py writes jobs.json in this repo's field names and
+#             `node index.js jobs.json` is the same tail all pipelines use.
+#   Targets   Countries and per-city splits come from markets.py (shared with
+#             linkedin.yml and google-jobs.yml), not from this file.
+#   Proxies   None. At ~96 searches/day Indeed does not need them, and cheap
+#             datacenter proxies are pre-blocked by the sites that would need
+#             them anyway. Only revisit if Indeed itself starts failing.
+
+name: JobSpy EU Frontend Scraper
+
+on:
+  # No `schedule:` on purpose - see docs/scheduling.md. GitHub's cron queue
+  # delayed this repo's runs by 28 min to 3h30m routinely and by 11h16m on
+  # 2026-08-27, so a Claude cloud routine dispatches this daily at 08:20 UTC
+  # (11:20 UTC+3) instead. Daily is still enough: HOURS_OLD=48 in the script
+  # overlaps the window, so a skipped or late run loses nothing.
+  workflow_dispatch:
+
+# needed to commit data/seen-jobs.json back
+permissions:
+  contents: write
+
+jobs:
+  scrape:
+    # Self-hosted Debian laptop, same as linkedin.yml - see the note there.
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/checkout@v4
+
+      # setup-python only supports Ubuntu images; uv fetches a standalone 3.12.
+      - uses: astral-sh/setup-uv@v6
+      - run: |
+          uv venv --python 3.12
+          uv pip install -r requirements.txt
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+
+      # no setup-node: index.js is dependency-free; needs `nodejs` from apt
+
+      - name: Scrape (JobSpy -> jobs.json)
+        run: python jobspy_scrape.py
+
+      - name: Save fresh jobs snapshot (for dedupe-jobs.yml)
+        run: cp jobs.json data/fresh-jobspy.json
+
+      - name: Filter, build CSV, notify (shared with Apify pipeline)
+        run: node index.js jobs.json
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+
+      - name: Persist seen jobs
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/seen-jobs.json data/fresh-jobspy.json data/counts-jobspy.csv
+          git diff --quiet --cached || git commit -m "chore: update seen + fresh jobs [skip ci]"
+          # Three source pipelines are now dispatched together, so their pushes
+          # race. They touch disjoint ledger files, so there is never a content
+          # conflict - only a stale branch tip - and a rebase + retry clears it.
+          # `if` keeps `bash -e` from aborting the step on a losing attempt.
+          for i in 1 2 3; do
+            if git pull --rebase && git push; then exit 0; fi
+            sleep $((i * 5))
+          done
+          echo "push failed after 3 attempts" >&2
+          exit 1

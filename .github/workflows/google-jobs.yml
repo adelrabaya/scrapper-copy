@@ -1,0 +1,65 @@
+# Google Jobs pipeline (SerpApi) - third source alongside jobspy.yml (Indeed/
+# Glassdoor) and linkedin.yml. Independent pipeline, own dedup ledger
+# (data/seen-jobs-google.json), same reasons as LinkedIn: request budgets and
+# ledgers must not collide. Filtering, CSV and the Telegram send are the
+# shared `node index.js jobs.json` path, not duplicated.
+#
+# SerpApi free tier is 250 searches/month. serpapi_scrape.py makes ONE CALL PER
+# LOCATION - 8 countries (GOOGLE_JOBS_COUNTRIES in markets.py) = 8 calls/run,
+# so a daily run is <=248/month on a 31-day month. That is the whole budget:
+# a single duplicate run in a month goes over. This is why this workflow has
+# no `schedule:` and is dispatched once a day by exactly one scheduler - see
+# docs/scheduling.md.
+
+name: Google Jobs EU Frontend Scraper
+
+on:
+  # No `schedule:` on purpose - see docs/scheduling.md. Dispatched daily by a
+  # Claude cloud routine. Keeping a GitHub cron here as well would double the
+  # SerpApi spend and blow the 250/month tier (see the budget note above).
+  workflow_dispatch:
+
+# needed to commit data/seen-jobs-google.json back
+permissions:
+  contents: write
+
+jobs:
+  scrape:
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/checkout@v4
+
+      # no setup-python/pip/setup-node: serpapi_scrape.py is stdlib-only
+      # (requirements.txt is the JobSpy pipelines' dependency, not this one's)
+      # and the runner's stock Python 3 + Node run everything here.
+      - name: Scrape (SerpApi google_jobs -> jobs.json)
+        run: python3 serpapi_scrape.py
+        env:
+          SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
+
+      - name: Save fresh jobs snapshot (for dedupe-jobs.yml)
+        run: cp jobs.json data/fresh-google.json
+
+      - name: Filter, build CSV, notify (shared with the other pipelines)
+        run: node index.js jobs.json
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SOURCE_LABEL: GoogleJobs
+
+      - name: Persist seen jobs
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/seen-jobs-google.json data/fresh-google.json data/counts-google.csv
+          git diff --quiet --cached || git commit -m "chore: update seen + fresh Google jobs [skip ci]"
+          # Three source pipelines are now dispatched together, so their pushes
+          # race. They touch disjoint ledger files, so there is never a content
+          # conflict - only a stale branch tip - and a rebase + retry clears it.
+          # `if` keeps `bash -e` from aborting the step on a losing attempt.
+          for i in 1 2 3; do
+            if git pull --rebase && git push; then exit 0; fi
+            sleep $((i * 5))
+          done
+          echo "push failed after 3 attempts" >&2
+          exit 1

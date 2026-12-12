@@ -1,0 +1,87 @@
+# LinkedIn pipeline - runs alongside jobspy.yml (Indeed + Glassdoor), same day,
+# same criteria, same Telegram chat. Separate because LinkedIn needs its own
+# request budget and its own dedup ledger (data/seen-jobs-linkedin.json); see
+# linkedin_scrape.py for why. Filtering, CSV and the Telegram send are the
+# shared `node index.js jobs.json` path, not duplicated. Countries and
+# per-city splits come from markets.py, shared with the other two sources.
+#
+# A plain dispatch (tier=all, the default) runs all 25 queries serially, about
+# 65 min of requests from one GitHub IP - the pattern LinkedIn soft-blocks.
+# The optional split schedule dispatches this twice, >=3h apart: `cities`
+# (Tier 1, 19 per-city queries) then `countries` (Tier 2, 6 country-wide).
+# Every tier shares the seen ledger but writes its own fresh snapshot. Each
+# completion triggers dedupe-jobs.yml via workflow_run, which skips the cities
+# tier (it runs ~3h before the rest) by matching the run-name below.
+
+name: LinkedIn EU Frontend Scraper
+run-name: LinkedIn EU Frontend Scraper (${{ inputs.tier || 'all' }})
+
+on:
+  # No `schedule:` on purpose - see docs/scheduling.md. A Claude cloud routine
+  # dispatches this daily, right after jobspy.yml, because GitHub's cron queue
+  # is unreliable here (up to 11h16m late on 2026-08-27). The two pipelines can
+  # still overlap; the push step below rebases, so that stays survivable.
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: "all = every query in one run (default). Split schedule: cities (Tier 1) and countries (Tier 2), dispatched >=3h apart."
+        type: choice
+        options: [all, cities, countries]
+        default: all
+
+# needed to commit data/seen-jobs-linkedin.json back
+permissions:
+  contents: write
+
+jobs:
+  scrape:
+    # Self-hosted (Debian laptop): free minutes on a private repo, and a
+    # residential IP LinkedIn throttles less. ~47 min/run of mostly sleep was
+    # most of the 2,000 hosted minutes. Keep the repo private - on a public repo
+    # fork PRs could run code on this machine. One runner = one job at a time,
+    # so cities/countries queue behind each other instead of running together.
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/checkout@v4
+
+      # setup-python only supports Ubuntu images; uv fetches a standalone 3.12
+      # on any Linux (Debian 13's system 3.13 may lack wheels jobspy pins).
+      - uses: astral-sh/setup-uv@v6
+      - run: |
+          uv venv --python 3.12
+          uv pip install -r requirements.txt
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+
+      # no setup-node: index.js is dependency-free; needs `nodejs` from apt
+
+      - name: Scrape (LinkedIn -> jobs.json)
+        run: python linkedin_scrape.py
+        env:
+          LINKEDIN_TIER: ${{ inputs.tier }}
+
+      - name: Save fresh jobs snapshot (for dedupe-jobs.yml)
+        run: cp jobs.json data/fresh-linkedin-${{ inputs.tier }}.json
+
+      - name: Filter, build CSV, notify (shared with the JobSpy pipeline)
+        run: node index.js jobs.json
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SOURCE_LABEL: LinkedIn-${{ inputs.tier }}
+
+      - name: Persist seen jobs
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/seen-jobs-linkedin.json data/fresh-linkedin-${{ inputs.tier }}.json data/counts-linkedin.csv
+          git diff --quiet --cached || git commit -m "chore: update seen + fresh LinkedIn (${{ inputs.tier }}) jobs [skip ci]"
+          # Three source pipelines are now dispatched together, so their pushes
+          # race. They touch disjoint ledger files, so there is never a content
+          # conflict - only a stale branch tip - and a rebase + retry clears it.
+          # `if` keeps `bash -e` from aborting the step on a losing attempt.
+          for i in 1 2 3; do
+            if git pull --rebase && git push; then exit 0; fi
+            sleep $((i * 5))
+          done
+          echo "push failed after 3 attempts" >&2
+          exit 1
