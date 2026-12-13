@@ -34,7 +34,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      # Check out the branch tip at job start, not the commit this run was
+      # dispatched at: a run that queued behind another (the concurrency group)
+      # must read the seen ledger that run just pushed, or it re-sends its jobs
+      # and its push conflicts on the same ledger file.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
 
       # no pip install: serpapi_scrape.py is stdlib-only (requirements.txt is
       # the JobSpy pipelines' dependency, not this one's).

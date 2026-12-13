@@ -53,7 +53,13 @@ jobs:
     env:
       TIER: ${{ inputs.tier || 'all' }}
     steps:
+      # Check out the branch tip at job start, not the commit this run was
+      # dispatched at: a run that queued behind another (the concurrency group)
+      # must read the seen ledger that run just pushed, or it re-sends its jobs
+      # and its push conflicts on the same ledger file.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
 
       - uses: actions/setup-python@v5
         with:
