@@ -1,14 +1,14 @@
 # scrapper-automation
 
 Three scrapers, one shared filter/CSV/Telegram tail, plus a daily cross-source merge.
-Everything runs on GitHub-hosted runners via GitHub cron, with a manual *Run workflow*
-button on each. No server needed; see [docs/scheduling.md](docs/scheduling.md).
+Everything runs on GitHub-hosted runners, dispatched daily by two Claude cloud routines,
+with a manual *Run workflow* button on each. No server needed; see [docs/scheduling.md](docs/scheduling.md).
 
 | Workflow | Source | Scraper | Ledger |
 |---|---|---|---|
-| `jobspy.yml` (08:17 UTC) | Indeed + Glassdoor, 12 EU countries, deep markets per city | python-jobspy | `data/seen-jobs.json` |
-| `linkedin.yml` (05:23 UTC cities, 08:27 UTC countries) | LinkedIn, same locations; scheduled as `tier=cities` + `tier=countries` ~3h apart, `tier=all` for manual runs | python-jobspy | `data/seen-jobs-linkedin.json` |
-| `google-jobs.yml` (08:37 UTC) | Google Jobs, 8 of those countries, country-level (no NO/LT/LV/PL: SerpApi cap) | SerpApi (stdlib only) | `data/seen-jobs-google.json` |
+| `jobspy.yml` (08:20 UTC) | Indeed + Glassdoor, 12 EU countries, deep markets per city | python-jobspy | `data/seen-jobs.json` |
+| `linkedin.yml` (05:20 UTC cities, 08:20 UTC countries) | LinkedIn, same locations; scheduled as `tier=cities` + `tier=countries` ~3h apart, `tier=all` for manual runs | python-jobspy | `data/seen-jobs-linkedin.json` |
+| `google-jobs.yml` (08:20 UTC) | Google Jobs, 8 of those countries, country-level (no NO/LT/LV/PL: SerpApi cap) | SerpApi (stdlib only) | `data/seen-jobs-google.json` |
 | `dedupe-jobs.yml` (auto, when the last source completes) | merges snapshots changed since the last merge; safe to re-dispatch | `dedupe_sources.py` | — |
 
 ## Flow

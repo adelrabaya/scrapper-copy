@@ -1,68 +1,61 @@
 # Pipeline scheduling
 
-## Current setup (2026-12): GitHub-hosted runners + GitHub cron
+## Current setup (2026-12): GitHub-hosted runners + Claude routines
 
-The self-hosted runner (the Debian laptop) is gone, so everything now runs
-on GitHub's own `ubuntu-latest` runners and is started by GitHub's `schedule:`
-cron. Nothing here depends on a machine you own. This repo is public, so
-Actions minutes on standard runners are free.
+The self-hosted runner (the Debian laptop) is gone, so every workflow runs on
+GitHub's own `ubuntu-latest` runners. This repo is public, so Actions minutes
+on standard runners are free.
 
-| UTC (Asia/Hebron) | Workflow | Takes |
+Two Claude cloud routines, separate from the original repo's two, start the
+day. They run in Anthropic's cloud, not on any machine you own:
+
+| UTC (Asia/Hebron) | Routine | Dispatches |
 |---|---|---|
-| 05:23 (08:23) | `linkedin.yml`, tier `cities` (19 per-city queries) | ~50 min |
-| 08:17 (11:17) | `jobspy.yml` | ~12 min |
-| 08:27 (11:27) | `linkedin.yml`, tier `countries` (6 queries) | ~16 min |
-| 08:37 (11:37) | `google-jobs.yml` (8 SerpApi calls) | ~1 min |
-| when the last source finishes | `dedupe-jobs.yml` (`workflow_run`, unchanged) | ~1 min |
+| 05:20 (08:20) | `Job scrapers - LinkedIn cities (05:20) - copy` | `linkedin.yml` tier `cities` |
+| 08:20 (11:20) | `Job scrapers - daily dispatch - copy` | `jobspy.yml`, `linkedin.yml` tier `countries`, `google-jobs.yml` |
+| when the last source finishes | (no routine) `dedupe-jobs.yml` via `workflow_run` | merged CSV |
 
-A scheduled LinkedIn run has no inputs. Its tier comes from *which* cron fired
-(`github.event.schedule`), in both `run-name` and the job's `TIER` env. If you
-change one of those cron strings, change it in all three places in
-`linkedin.yml`.
+Each routine dispatches, confirms each run started, and stops. It doesn't
+wait: the rest of the chain needs no scheduler. Every source sends its own
+Telegram CSV when it finishes, and the merge fires itself after the last one.
 
-The history below explains why the crons were removed in August. That still
-applies: GitHub may start these runs hours late or drop one. It is acceptable
-because `HOURS_OLD=48` overlaps the window and the dedupe gate keys on commits,
-not clock times. If a day is missed, use the manual run below.
+**Why not GitHub cron (tried 2026-12-12).** The schedules were added
+with this move and did not fire at all on their first day (05:23 to 08:37 UTC,
+nothing by 13:48). That matches the August history below. The crons were
+removed again, so the routines are the only scheduler.
 
-**One scheduler only.** The Claude routines described below
-(`trig_01McS8r8wUuekisixkvABro4`, `trig_01HSfjYsPcRbMpfjTmihEFS9`) target
-`adelrabaya/scrapper-automation`, not this repo, so they do not double-run
-anything here. Never point a second scheduler at this repo's `google-jobs.yml`
-while this cron is on: that doubles the SerpApi spend (see the budget below).
-The same applies if the laptop comes back and the original repo's runs start
-again with the same `SERPAPI_KEY`: 16 calls/day means the free tier runs out
-mid-month.
+**One scheduler only.** Never add a `schedule:` back while these routines are
+on, and never point the original repo's routines here too: `google-jobs.yml`
+would run twice a day and blow the SerpApi free tier (budget below). The
+original routines still target `adelrabaya/scrapper-automation`; if that repo's
+runs come back with the same `SERPAPI_KEY`, the two repos together spend
+16 calls/day.
+
+**Dispatch mechanism in the routine sandbox.** `gh api -X POST
+repos/adelrabaya/scrapper-copy/actions/workflows/<file>/dispatches -f ref=main`
+works from a cloud session (verified 2026-12-12). The GitHub MCP tools
+described below are the fallback.
 
 **LinkedIn on hosted IPs.** GitHub-hosted runners use datacenter IPs, which
 LinkedIn throttles harder than the laptop's residential one. If
 `data/counts-linkedin.csv` starts showing zeros where there used to be rows,
-that is a soft block, not a quiet market.
+that is a soft block, not a quiet market. Glassdoor (Germany, Netherlands,
+Austria only) already 403s every request from hosted IPs. Indeed carries those
+countries, and the run does not fail.
 
 **Manual run, without a laptop:** GitHub web or mobile app → Actions → pick
-the workflow → *Run workflow*. For LinkedIn, choose the tier there. With `gh`
-anywhere:
+the workflow → *Run workflow* (choose the tier for LinkedIn). Or fire a
+routine from <https://claude.ai/code/routines>. With `gh` anywhere:
 
 ```bash
 gh workflow run jobspy.yml -R adelrabaya/scrapper-copy
 ```
 
-```bash
-gh workflow run linkedin.yml -R adelrabaya/scrapper-copy -f tier=all
-```
-
-```bash
-gh workflow run google-jobs.yml -R adelrabaya/scrapper-copy
-```
-
-`dedupe-jobs.yml` still fires itself when the last of them finishes.
+`dedupe-jobs.yml` still fires itself when the last source finishes.
 
 **Required repo secrets** (Settings → Secrets and variables → Actions):
-`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `SERPAPI_KEY`.
-
-**Scheduled workflows on public repos** are auto-disabled after 60 days with
-no repo activity. The daily ledger commits count as activity, so this only
-bites if every pipeline stops committing for two months.
+`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` (keep the leading `-` of a group
+ID), `SERPAPI_KEY`.
 
 ---
 

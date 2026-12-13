@@ -14,12 +14,11 @@
 name: Google Jobs EU Frontend Scraper
 
 on:
-  # Exactly one scheduler: this cron. Do NOT also point a Claude routine (or
-  # anything else) at this workflow - a second daily run doubles the SerpApi
-  # spend and blows the 250/month tier (see the budget note above). Manual
-  # runs cost 8 calls each too: only use them to replace a missed day.
-  schedule:
-    - cron: "37 8 * * *"
+  # Exactly one scheduler: the Claude routine "Job scrapers - daily dispatch -
+  # copy" (08:20 UTC). Do NOT add a `schedule:` here or a second scheduler - a
+  # second daily run doubles the SerpApi spend and blows the 250/month tier
+  # (see the budget note above). Manual runs cost 8 calls each too: only use
+  # them to replace a missed day.
   workflow_dispatch:
 
 concurrency:

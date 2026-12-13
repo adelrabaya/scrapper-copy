@@ -14,19 +14,14 @@
 # tier (it runs ~3h before the rest) by matching the run-name below.
 
 name: LinkedIn EU Frontend Scraper
-# A scheduled run has no inputs; its tier comes from which cron fired. Keep
-# these crons in sync with the TIER expression under `env:` below. The
-# "(cities)" suffix matters: dedupe-jobs.yml skips that tier by display title.
-run-name: LinkedIn EU Frontend Scraper (${{ inputs.tier || (github.event.schedule == '23 5 * * *' && 'cities') || (github.event.schedule == '27 8 * * *' && 'countries') || 'all' }})
+# The "(cities)" suffix matters: dedupe-jobs.yml skips that tier by display title.
+run-name: LinkedIn EU Frontend Scraper (${{ inputs.tier || 'all' }})
 
 on:
-  # GitHub cron is the scheduler again (see docs/scheduling.md). Split
-  # schedule: Tier 1 (cities) at 05:23, Tier 2 (countries) ~3h later with the
-  # rest of the day's batch. The push step below rebases, so overlapping with
-  # the other pipelines stays survivable.
-  schedule:
-    - cron: "23 5 * * *" # tier=cities
-    - cron: "27 8 * * *" # tier=countries
+  # No `schedule:` on purpose - see docs/scheduling.md. Two Claude routines
+  # dispatch it: tier=cities at 05:20 UTC, tier=countries at 08:20 UTC with the
+  # rest of the batch. The push step below rebases, so overlapping with the
+  # other pipelines stays survivable.
   workflow_dispatch:
     inputs:
       tier:
@@ -56,7 +51,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
-      TIER: ${{ inputs.tier || (github.event.schedule == '23 5 * * *' && 'cities') || (github.event.schedule == '27 8 * * *' && 'countries') || 'all' }}
+      TIER: ${{ inputs.tier || 'all' }}
     steps:
       - uses: actions/checkout@v4
 

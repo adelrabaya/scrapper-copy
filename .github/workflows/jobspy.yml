@@ -19,15 +19,14 @@
 name: JobSpy EU Frontend Scraper
 
 on:
-  # GitHub cron is the scheduler again (the self-hosted laptop is gone - see
-  # docs/scheduling.md). GitHub often starts cron runs late; HOURS_OLD=48 in
-  # the script overlaps the window, so a late or dropped run loses nothing.
-  schedule:
-    - cron: "17 8 * * *"
+  # No `schedule:` on purpose - GitHub's cron never fired here (2026-12-13) and
+  # was hours late before. The Claude routine "Job scrapers - daily dispatch -
+  # copy" dispatches this at 08:20 UTC; see docs/scheduling.md. HOURS_OLD=48
+  # overlaps the window, so a late or missed day loses nothing.
   # Manual run: Actions tab -> this workflow -> Run workflow.
   workflow_dispatch:
 
-# Never two at once (a manual run on top of the scheduled one just queues).
+# Never two at once (a manual run on top of the routine's one just queues).
 concurrency:
   group: jobspy
   cancel-in-progress: false
