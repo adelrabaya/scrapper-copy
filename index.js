@@ -237,24 +237,43 @@ const csvEscape = (value) => {
 const toCsv = (items) =>
   [CSV_FIELDS.join(','), ...items.map((it) => CSV_FIELDS.map((f) => csvEscape(it[f])).join(','))].join('\n');
 
+// Hosted runners occasionally time out connecting to api.telegram.org
+// (2026-12-13: ETIMEDOUT on the merged CSV, after every scrape had succeeded).
+// A network error is retried; an HTTP error response is not, so a bad token or
+// chat id still fails fast. A body is rebuilt per attempt via the factory.
+async function telegramFetch(url, makeInit, attempts = 4) {
+  for (let i = 1; ; i++) {
+    try {
+      return await fetch(url, makeInit());
+    } catch (err) {
+      if (i >= attempts) throw err;
+      console.warn(`Telegram request failed (${err.cause?.code || err.message}), retry ${i}/${attempts - 1}`);
+      await new Promise((r) => setTimeout(r, 5000 * i));
+    }
+  }
+}
+
 async function sendTelegramMessage(token, chatId, text) {
-  const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+  const res = await telegramFetch(`https://api.telegram.org/bot${token}/sendMessage`, () => ({
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'Markdown' })
-  });
+  }));
   if (!res.ok) throw new Error(`Telegram: ${res.status} ${await res.text()}`);
 }
 
 async function sendTelegramDocument(token, chatId, buffer, filename, caption) {
-  const formData = new FormData();
-  formData.append('chat_id', chatId);
-  formData.append('document', new Blob([buffer]), filename);
-  if (caption) formData.append('caption', caption);
-  const res = await fetch(`https://api.telegram.org/bot${token}/sendDocument`, {
+  const form = () => {
+    const formData = new FormData();
+    formData.append('chat_id', chatId);
+    formData.append('document', new Blob([buffer]), filename);
+    if (caption) formData.append('caption', caption);
+    return formData;
+  };
+  const res = await telegramFetch(`https://api.telegram.org/bot${token}/sendDocument`, () => ({
     method: 'POST',
-    body: formData
-  });
+    body: form()
+  }));
   if (!res.ok) throw new Error(`Telegram: ${res.status} ${await res.text()}`);
 }
 
