@@ -49,7 +49,9 @@ jobs:
     # the old residential one - the cities/countries split exists to spread the
     # requests; watch data/counts-linkedin.csv for zeros (soft block).
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    # 429 retries + paced description fetch made a 6-location run take 34 min
+    # (2026-12-14); the 19-location cities tier needs the headroom.
+    timeout-minutes: 180
     env:
       TIER: ${{ inputs.tier || 'all' }}
     steps:
