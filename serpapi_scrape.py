@@ -66,7 +66,9 @@ def to_repo_shape(job):
 
 
 def scrape_all():
-    api_key = os.environ.get("SERPAPI_KEY")
+    # strip(): a key pasted on a phone often carries a trailing space/newline,
+    # which SerpApi answers with 401 Unauthorized on every call.
+    api_key = (os.environ.get("SERPAPI_KEY") or "").strip()
     if not api_key:
         print("  ! SERPAPI_KEY not set, skipping Google Jobs", file=sys.stderr)
         return []
