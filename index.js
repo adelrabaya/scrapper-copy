@@ -14,6 +14,11 @@ const checkEnv = (name) => {
 // a Contentful/Strapi posting need not mention react or frontend, and this
 // list is an AND-gate on the description.
 const INCLUDE_KEYWORDS = ['react', 'next.js', 'nextjs', 'typescript', 'frontend', 'front-end', 'tailwind', 'vue', 'angular', 'cms', 'contentful', 'strapi'];
+// No description (LinkedIn blocked the detail request): judge on the title
+// alone, flagged so the job is checked by hand. Same keywords plus generic
+// frontend titles that a description would normally confirm.
+const TITLE_ONLY_KEYWORDS = [...INCLUDE_KEYWORDS, 'javascript', 'web developer', 'web engineer', 'ui developer', 'ui engineer'];
+const NO_DESC_FLAG = 'no description (LinkedIn blocked it) - title match only, check the posting';
 const BACKEND_KEYWORDS = ['java', 'c++', 'c#', '.net', 'django', 'spring', 'ruby', 'php', 'rust', 'golang'];
 // STACK REJECT: genuinely different platforms that pass the include gate (they
 // mention "frontend"/"typescript") but aren't Next.js/React/TS work. Title match
@@ -186,6 +191,10 @@ const containsAny = (text, keywords) => {
   return keywords.some((k) => lower.includes(k));
 };
 
+// 'javascript' contains 'java': strip it first, or every JavaScript role whose
+// title and description both say so reads as a Java backend job.
+const hasBackend = (text) => containsAny(text.replace(/javascript/gi, ''), BACKEND_KEYWORDS);
+
 // share of characters outside latin letters/digits/common punctuation
 const nonLatinRatio = (text) => {
   if (!text) return 0;
@@ -215,17 +224,18 @@ const altFrameworkFlag = ({ title = '', descriptionText = '' }) => {
 };
 const flagsFor = (job) =>
   [...FLAG_RULES.filter(([re]) => re.test(`${job.title || ''} ${job.descriptionText || ''}`)).map(([, reason]) => reason),
-    altFrameworkFlag(job)].filter(Boolean).join('; ');
+    altFrameworkFlag(job), (job.descriptionText || '').trim() ? '' : NO_DESC_FLAG].filter(Boolean).join('; ');
 
 const passesFilter = (job) => {
   const desc = job.descriptionText || '';
   const title = job.title || '';
   if (nonLatinRatio(title) > 0.25 || nonLatinRatio(desc) > 0.25) return false;
+  if (!desc.trim()) return containsAny(title, TITLE_ONLY_KEYWORDS) && !hasBackend(title);
   const hasInclude = containsAny(desc, INCLUDE_KEYWORDS);
   if (!hasInclude) return false; // FRONTEND INCLUSION
   // BACKEND EXCLUSION: drop only when both desc and title mention a backend keyword
   // (title match confirms it's a backend role, not a passing mention).
-  if (containsAny(desc, BACKEND_KEYWORDS) && containsAny(title, BACKEND_KEYWORDS)) return false;
+  if (hasBackend(desc) && hasBackend(title)) return false;
   return true;
 };
 
@@ -364,6 +374,16 @@ function selfCheck() {
   assert.match(flagsFor({ title: 'Angular Developer', descriptionText: 'TypeScript, RxJS' }), /Angular-led.*mild negative/);
   assert.match(flagsFor({ title: 'Frontend Developer', descriptionText: 'Vue 3 and Nuxt' }), /Vue-led/);
   assert.match(flagsFor({ title: 'Vue.JS Developer', descriptionText: '' }), /^Vue-led/, 'canonical name');
+  // No description: kept on a frontend title (flagged), dropped otherwise.
+  assert.ok(passesFilter({ title: 'Senior Frontend Engineer', descriptionText: '' }), 'title-only frontend job kept');
+  assert.ok(passesFilter({ title: 'JavaScript Developer', descriptionText: '' }), 'generic frontend title kept');
+  assert.ok(!passesFilter({ title: 'Data Analyst', descriptionText: '' }), 'non-frontend title dropped');
+  assert.ok(!passesFilter({ title: 'Java Developer (React nice to have)', descriptionText: '' }), 'backend title dropped');
+  assert.match(flagsFor({ title: 'Frontend Developer', descriptionText: '' }), /no description/);
+  assert.ok(passesFilter({ title: 'JavaScript Developer', descriptionText: 'Modern JavaScript and React' }),
+    'javascript is not java');
+  assert.ok(!passesFilter({ title: 'Java Developer', descriptionText: 'Java, Spring and some React' }), 'java still is');
+  assert.doesNotMatch(flagsFor({ title: 'Frontend Developer', descriptionText: 'React' }), /no description/);
   assert.match(flagsFor({ title: 'sveltekit engineer', descriptionText: '' }), /^Svelte-led/, 'canonical name');
   assert.equal(flagsFor({ title: 'Frontend Developer', descriptionText: 'React; some legacy Angular' }), '',
     'React-led job with a passing Angular mention is not flagged');

@@ -43,22 +43,61 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Fan-out: LinkedIn rate-limits per IP, and one GitHub runner gets about 45
+  # description requests before it is blocked for the rest of the run
+  # (2026-12-15); a single-runner cities run then retried until the 3h timeout
+  # and lost the day (2026-12-19/20/22). Each matrix job is a fresh runner with
+  # its own IP that takes every 8th query and fetches only its own new jobs'
+  # descriptions, so the blocks never pile up on one IP. Public repo, so the
+  # extra runners cost no minutes. The combine job below does everything that
+  # must happen once: seen ledger, count log, filter, Telegram, push.
   scrape:
-    # GitHub-hosted (the self-hosted laptop is gone). Public repo, so minutes
-    # are free. Hosted IPs are datacenter IPs LinkedIn throttles harder than
-    # the old residential one - the cities/countries split exists to spread the
-    # requests; watch data/counts-linkedin.csv for zeros (soft block).
     runs-on: ubuntu-latest
-    # 429 retries + paced description fetch made a 6-location run take 34 min
-    # (2026-12-14); the 19-location cities tier needs the headroom.
-    timeout-minutes: 180
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false # one blocked shard must not cancel the others
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     env:
       TIER: ${{ inputs.tier || 'all' }}
     steps:
       # Check out the branch tip at job start, not the commit this run was
       # dispatched at: a run that queued behind another (the concurrency group)
-      # must read the seen ledger that run just pushed, or it re-sends its jobs
-      # and its push conflicts on the same ledger file.
+      # must read the seen ledger that run just pushed, or it re-fetches and
+      # re-sends its jobs.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+
+      - name: Scrape this shard (LinkedIn -> shard file)
+        run: python linkedin_scrape.py --shard-out shard-${{ matrix.shard }}.json
+        env:
+          LINKEDIN_TIER: ${{ env.TIER }}
+          LINKEDIN_SHARD: ${{ matrix.shard }}
+          LINKEDIN_SHARDS: 8
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: shard-${{ matrix.shard }}.json
+          retention-days: 3
+
+  combine:
+    needs: scrape
+    # Run even if some shards failed: combine skips missing shard files, so a
+    # blocked or crashed shard costs only its own locations.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TIER: ${{ inputs.tier || 'all' }}
+    steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.ref_name }}
@@ -73,10 +112,14 @@ jobs:
         with:
           node-version: 22
 
-      - name: Scrape (LinkedIn -> jobs.json)
-        run: python linkedin_scrape.py
-        env:
-          LINKEDIN_TIER: ${{ env.TIER }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          merge-multiple: true
+          path: shards
+
+      - name: Combine shards (-> jobs.json, seen ledger, counts)
+        run: python linkedin_scrape.py --combine $(ls shards/shard-*.json 2>/dev/null)
 
       - name: Save fresh jobs snapshot (for dedupe-jobs.yml)
         run: cp jobs.json data/fresh-linkedin-${{ env.TIER }}.json

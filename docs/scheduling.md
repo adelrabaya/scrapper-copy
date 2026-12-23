@@ -36,12 +36,18 @@ repos/adelrabaya/scrapper-copy/actions/workflows/<file>/dispatches -f ref=main`
 works from a cloud session (verified 2026-12-12). The GitHub MCP tools
 described below are the fallback.
 
-**LinkedIn on hosted IPs.** GitHub-hosted runners use datacenter IPs, which
-LinkedIn throttles harder than the laptop's residential one. If
-`data/counts-linkedin.csv` starts showing zeros where there used to be rows,
-that is a soft block, not a quiet market. Glassdoor (Germany, Netherlands,
-Austria only) already 403s every request from hosted IPs. Indeed carries those
-countries, and the run does not fail.
+**LinkedIn on hosted IPs.** LinkedIn rate-limits per IP. One GitHub runner
+gets about 45 description requests before it is blocked for the rest of the run,
+and a single-runner cities run then retried until its 3h timeout (lost
+2026-12-19/20/22). So `linkedin.yml` fans out: 8 matrix jobs, each a fresh
+runner with its own IP, take every 8th query and fetch descriptions only for
+their own new jobs (paced, 429 backoff). One `combine` job merges the shard
+files and does the once-only work: seen ledger, count log, filter, Telegram,
+push. A failed shard costs only its own locations. Jobs whose description
+still could not be fetched are judged on the title alone in `index.js`, and the
+CSV's `flags` column marks them *no description*. Glassdoor (Germany,
+Netherlands, Austria only) 403s every request from hosted IPs; Indeed carries
+those countries.
 
 **Manual run, without a laptop:** GitHub web or mobile app → Actions → pick
 the workflow → *Run workflow* (choose the tier for LinkedIn). Or fire a

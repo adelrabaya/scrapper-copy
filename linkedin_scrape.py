@@ -48,6 +48,16 @@ base.COUNTS_FILE = Path("data/counts-linkedin.csv")
 TIER = os.environ.get("LINKEDIN_TIER", "all")
 QUERIES = {"all": queries, "cities": city_queries, "countries": country_queries}[TIER]()
 
+# Sharding (linkedin.yml's matrix): LinkedIn rate-limits per IP, and one GitHub
+# runner gets roughly 45 description requests before it is blocked for the rest
+# of the run (2026-12-15). Every matrix job is a fresh runner with its own IP,
+# so each shard takes every SHARDS-th query, scrapes it and fetches its own new
+# jobs' descriptions, then hands a shard file to one combine job (--combine)
+# that applies the seen ledger, logs counts and writes jobs.json once.
+SHARD = int(os.environ.get("LINKEDIN_SHARD", "0"))
+SHARDS = int(os.environ.get("LINKEDIN_SHARDS", "1"))
+QUERIES = QUERIES[SHARD::SHARDS]
+
 SEARCH_TERMS = base.SEARCH_TERMS
 HOURS_OLD = base.HOURS_OLD
 RESULTS_PER_SEARCH = 12
@@ -123,8 +133,7 @@ def scrape_all():
             counts[location] += len(df)
             rows.extend(base._records(df))
             time.sleep(random.uniform(*SLEEP_RANGE))
-    base.log_counts("linkedin", counts)
-    return rows
+    return rows, counts
 
 
 def _job_id(link):
@@ -190,14 +199,57 @@ def fetch_descriptions(jobs, get=None, sleep=time.sleep):
     print(f"Descriptions: {got}/{len(todo)} fetched")
 
 
-def main():
-    print(f"LinkedIn ({TIER}): {len(QUERIES)} locations x {len(SEARCH_TERMS)} terms, last {HOURS_OLD}h")
-    jobs = [base.to_repo_shape(r) for r in scrape_all()]
+def scrape_shard():
+    """Search this shard's queries and fetch descriptions for its new jobs."""
+    print(f"LinkedIn ({TIER}, shard {SHARD + 1}/{SHARDS}): {len(QUERIES)} locations "
+          f"x {len(SEARCH_TERMS)} terms, last {HOURS_OLD}h")
+    rows, counts = scrape_all() if QUERIES else ([], {})
+    jobs = [base.to_repo_shape(r) for r in rows]
     # Only new jobs are worth a description request; emit() re-applies the same
     # seen filter, so this changes the request count, not the output set.
     seen = base.load_seen()
     fetch_descriptions([j for j in jobs if j["link"] and j["link"] not in seen])
+    return jobs, counts
+
+
+def combine(paths):
+    """Merge shard files (a missing or broken shard is skipped), then the
+    shared tail: count log, seen filter, jobs.json, ledger."""
+    jobs, counts = [], {}
+    for path in paths:
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            print(f"  ! shard {path} unreadable, skipping: {e}", file=sys.stderr)
+            continue
+        jobs.extend(data["jobs"])
+        counts.update(data["counts"])
+    # Two shards can both find one job (a city and its country overlap);
+    # keep the copy that has a description.
+    by_link = {}
+    for j in jobs:
+        if j["link"] not in by_link or (j["descriptionText"] and not by_link[j["link"]]["descriptionText"]):
+            by_link[j["link"]] = j
+    jobs = list(by_link.values())
+    have = sum(1 for j in jobs if j["descriptionText"])
+    print(f"Combined {len(paths)} shard file(s): {len(jobs)} jobs, {have} with a description")
+    base.log_counts("linkedin", counts)
     base.emit(jobs)
+
+
+def main():
+    if "--shard-out" in sys.argv:
+        out = Path(sys.argv[sys.argv.index("--shard-out") + 1])
+        jobs, counts = scrape_shard()
+        out.write_text(json.dumps({"jobs": jobs, "counts": counts}, ensure_ascii=False, allow_nan=False),
+                       encoding="utf-8")
+        print(f"Wrote {out}: {len(jobs)} jobs")
+    elif "--combine" in sys.argv:
+        combine(sys.argv[sys.argv.index("--combine") + 1:])
+    else:  # unsharded, e.g. a local run: everything in one process
+        jobs, counts = scrape_shard()
+        base.log_counts("linkedin", counts)
+        base.emit(jobs)
 
 
 def self_check():
@@ -241,6 +293,30 @@ def self_check():
     assert not any("1000099" in c for c in calls), "jobs with a description are not re-fetched"
     blocked = len(calls) - 3  # after the first two jobs, every reply is 429
     assert blocked == GIVE_UP_AFTER * (len(BACKOFF) + 1), f"give-up budget, got {blocked}"
+
+    # Sharding covers every query exactly once.
+    allq = {"all": queries, "cities": city_queries, "countries": country_queries}[TIER]()
+    parts = [allq[i::6] for i in range(6)]
+    assert sorted(q for part in parts for q in part) == sorted(allq), "shards must partition the queries"
+
+    # Combine: merges shards, prefers the copy with a description, skips a
+    # missing shard, applies the seen ledger, writes jobs.json.
+    a = Path("_selfcheck-shard-a.json"); b = Path("_selfcheck-shard-b.json")
+    mk = lambda link, d="": {**base.to_repo_shape({"job_url": link}), "descriptionText": d}
+    a.write_text(json.dumps({"jobs": [mk("https://li/1"), mk("https://li/3")], "counts": {"X": 2}}))
+    b.write_text(json.dumps({"jobs": [mk("https://li/3", "react"), mk("https://li/4")], "counts": {"Y": 2}}))
+    counts_file, out_file = base.COUNTS_FILE, base.OUT_FILE
+    base.COUNTS_FILE, base.OUT_FILE = Path("_selfcheck-counts.csv"), Path("_selfcheck-jobs.json")
+    try:
+        combine([str(a), str(b), "_selfcheck-missing.json"])
+        out = {j["link"]: j for j in json.loads(base.OUT_FILE.read_text())}
+        assert set(out) == {"https://li/3", "https://li/4"}, f"seen https://li/1 dropped, dupes merged: {set(out)}"
+        assert out["https://li/3"]["descriptionText"] == "react", "keep the copy with a description"
+        assert "X,2" in base.COUNTS_FILE.read_text() and "Y,2" in base.COUNTS_FILE.read_text()
+    finally:
+        for f in (a, b, base.COUNTS_FILE, base.OUT_FILE):
+            f.unlink(missing_ok=True)
+        base.COUNTS_FILE, base.OUT_FILE = counts_file, out_file
     SEEN_FILE.unlink()
     print("self-check ok")
 
